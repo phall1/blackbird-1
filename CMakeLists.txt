@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.28)
+cmake_minimum_required(VERSION 4.3)
 if(NOT DEFINED CMAKE_C_COMPILER AND NOT DEFINED ENV{CC})
   if(CMAKE_HOST_APPLE)
     foreach(_bb_llvm_c IN ITEMS "/opt/homebrew/opt/llvm/bin/clang" "/usr/local/opt/llvm/bin/clang")
@@ -38,12 +38,14 @@ else()
 endif()
 set(BLACKBIRD_COMPILER_PROFILE "${BLACKBIRD_DEFAULT_COMPILER_PROFILE}" CACHE STRING "Explicit qualified compiler profile")
 if(BLACKBIRD_COMPILER_PROFILE STREQUAL "macos-llvm23")
-  set(BLACKBIRD_REQUIRED_CLANG "23.1.2")
+  set(BLACKBIRD_REQUIRED_CLANG_MIN "23.1.2")
+  set(BLACKBIRD_REQUIRED_CLANG_MAX "23.2.0")
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     message(FATAL_ERROR "macos-llvm23 requires its declared Darwin host")
   endif()
 elseif(BLACKBIRD_COMPILER_PROFILE STREQUAL "linux-llvm23")
-  set(BLACKBIRD_REQUIRED_CLANG "23.1.3")
+  set(BLACKBIRD_REQUIRED_CLANG_MIN "23.1.3")
+  set(BLACKBIRD_REQUIRED_CLANG_MAX "23.2.0")
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "linux-llvm23 requires its declared Linux host")
   endif()
@@ -51,8 +53,9 @@ else()
   message(FATAL_ERROR "Unknown compiler profile; refusing fallback")
 endif()
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR
-   NOT CMAKE_CXX_COMPILER_VERSION VERSION_EQUAL "${BLACKBIRD_REQUIRED_CLANG}")
-  message(FATAL_ERROR "This tooling profile requires LLVM Clang ${BLACKBIRD_REQUIRED_CLANG}")
+   CMAKE_CXX_COMPILER_VERSION VERSION_LESS "${BLACKBIRD_REQUIRED_CLANG_MIN}" OR
+   NOT CMAKE_CXX_COMPILER_VERSION VERSION_LESS "${BLACKBIRD_REQUIRED_CLANG_MAX}")
+  message(FATAL_ERROR "This tooling profile requires LLVM Clang 23.1.x (>= ${BLACKBIRD_REQUIRED_CLANG_MIN}, < ${BLACKBIRD_REQUIRED_CLANG_MAX}); found ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
 endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_STANDARD 23)
@@ -268,12 +271,13 @@ if(Git_FOUND AND EXISTS "${CMAKE_SOURCE_DIR}/.git/HEAD")
     endif()
   endif()
 endif()
+set(BLACKBIRD_RELEASE_VERSION "v0.9.1" CACHE STRING "Semantic release version tag (e.g. v0.9.1)")
 set(BLACKBIRD_BUILD_LABEL "${CMAKE_BUILD_TYPE}")
 if(NOT BLACKBIRD_BUILD_LABEL)
   set(BLACKBIRD_BUILD_LABEL "default")
 endif()
 set(BLACKBIRD_VERSION_STRING
-  "blackbird ${BLACKBIRD_GIT_COMMIT} (lua ${LUA_VERSION_STRING}, ${BLACKBIRD_BUILD_LABEL}, ${BLACKBIRD_COMPILER_PROFILE})")
+  "blackbird ${BLACKBIRD_RELEASE_VERSION} (${BLACKBIRD_GIT_COMMIT}, lua ${LUA_VERSION_STRING}, ${BLACKBIRD_BUILD_LABEL}, ${BLACKBIRD_COMPILER_PROFILE})")
 add_library(blackbird_coding src/coding.cpp src/coding_lua.cpp src/coding_provider.cpp src/coding_dispatch.cpp src/context_workbench.cpp src/hooks.cpp src/hooks_view.cpp src/workflows.cpp src/chat_view.cpp src/task_view.cpp src/sprite.cpp src/terminal.cpp src/terminal_custody.cpp src/session.cpp src/backstop.cpp src/station.cpp)
 target_sources(blackbird_coding PRIVATE src/openrouter.cpp src/responses_provider.cpp src/anthropic_provider.cpp src/chat_provider.cpp src/application.cpp src/host_tools.cpp)
 add_executable(anthropic_provider_test tests/anthropic_provider_test.cpp)
@@ -322,7 +326,10 @@ set(BLACKBIRD_RESOURCE_ROOT "${CMAKE_SOURCE_DIR}" CACHE PATH "Owned runtime prog
 target_compile_definitions(blackbird PRIVATE BLACKBIRD_WORKFLOW="${BLACKBIRD_RESOURCE_ROOT}/programs/turn.lua")
 target_compile_definitions(blackbird PRIVATE BLACKBIRD_PROFILE_DIRECTORY="${BLACKBIRD_RESOURCE_ROOT}/profiles/providers")
 target_compile_definitions(blackbird PRIVATE BLACKBIRD_VERSION_STRING="${BLACKBIRD_VERSION_STRING}")
-target_compile_definitions(blackbird_coding PRIVATE BLACKBIRD_SPRITE_ASSET="${BLACKBIRD_RESOURCE_ROOT}/assets/sr71.png")
+target_compile_definitions(blackbird_coding PRIVATE
+  BLACKBIRD_SPRITE_ASSET="${BLACKBIRD_RESOURCE_ROOT}/assets/sr71.png"
+  BLACKBIRD_VERSION_STRING="${BLACKBIRD_VERSION_STRING}"
+  BLACKBIRD_RELEASE_VERSION="${BLACKBIRD_RELEASE_VERSION}")
 add_executable(terminal_edge_fixture tests/terminal_edge_fixture.cpp)
 target_link_libraries(terminal_edge_fixture PRIVATE blackbird_coding)
 add_test(NAME terminal_edge_physical COMMAND ${Python3_EXECUTABLE}
@@ -856,6 +863,12 @@ set_tests_properties(coding_file_raw PROPERTIES TIMEOUT 60)
 add_executable(raw_file_test tests/raw_file_test.cpp)
 target_link_libraries(raw_file_test PRIVATE blackbird_coding Threads::Threads ${CMAKE_DL_LIBS})
 set_target_properties(raw_file_test PROPERTIES ENABLE_EXPORTS ON)
+if(APPLE)
+  target_link_options(raw_file_test PRIVATE
+    "LINKER:-u,_bb_file_before_stdio"
+    "LINKER:-u,_bb_file_after_stdio"
+    "LINKER:-u,_bb_file_observed_stdio")
+endif()
 add_test(NAME raw_file COMMAND raw_file_test)
 set_tests_properties(raw_file PROPERTIES TIMEOUT 120)
 add_library(raw_file_stdio SHARED tests/raw_file_stdio.cpp)
@@ -1368,13 +1381,23 @@ if(CMAKE_HOST_APPLE AND NOT DEFINED OPENSSL_ROOT_DIR AND NOT DEFINED ENV{OPENSSL
 endif()
 set(BLACKBIRD_STATIC_OPENSSL "auto" CACHE STRING "Link static libcrypto.a when available: auto (Release on macOS), on, off")
 set_property(CACHE BLACKBIRD_STATIC_OPENSSL PROPERTY STRINGS auto on off)
-if(BLACKBIRD_STATIC_OPENSSL STREQUAL "on" OR
-   (BLACKBIRD_STATIC_OPENSSL STREQUAL "auto" AND NOT BLACKBIRD_DEBUG AND CMAKE_SYSTEM_NAME STREQUAL "Darwin"))
+if(BLACKBIRD_STATIC_OPENSSL STREQUAL "on")
   set(OPENSSL_USE_STATIC_LIBS TRUE)
+elseif(BLACKBIRD_STATIC_OPENSSL STREQUAL "auto" AND NOT BLACKBIRD_DEBUG AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+  # Static only when the selected OpenSSL root ships the archives. A static
+  # search elsewhere could pair these headers with another installation's
+  # libcrypto.a; without archives (e.g. a Nix dev shell) link shared libraries.
+  string(REPLACE ":" ";" _bb_openssl_roots "$ENV{OPENSSL_ROOT_DIR}")
+  foreach(_bb_openssl_root IN LISTS OPENSSL_ROOT_DIR _bb_openssl_roots)
+    if(EXISTS "${_bb_openssl_root}/lib/libcrypto.a" AND EXISTS "${_bb_openssl_root}/lib/libssl.a")
+      set(OPENSSL_USE_STATIC_LIBS TRUE)
+      break()
+    endif()
+  endforeach()
 elseif(NOT BLACKBIRD_STATIC_OPENSSL STREQUAL "off" AND NOT BLACKBIRD_STATIC_OPENSSL STREQUAL "auto")
   message(FATAL_ERROR "BLACKBIRD_STATIC_OPENSSL must be auto, on, or off")
 endif()
-find_package(OpenSSL 3.0 REQUIRED)
+find_package(OpenSSL 3.2 REQUIRED)
 target_sources(blackbird_foundation PRIVATE src/mp_protocol.cpp src/mp_client.cpp src/mp_room_v2.cpp)
 target_link_libraries(blackbird_foundation PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 add_executable(mp_protocol_test tests/mp_protocol_test.cpp)
@@ -1410,7 +1433,7 @@ elseif(NOT BLACKBIRD_ENABLE_IROH STREQUAL "off")
   message(FATAL_ERROR "BLACKBIRD_ENABLE_IROH must be auto, on, or off")
 endif()
 
-target_sources(blackbird_foundation PRIVATE src/p2p_transport.cpp)
+target_sources(blackbird_foundation PRIVATE src/p2p_transport.cpp src/mp_mls.cpp)
 if(BLACKBIRD_USE_IROH)
   set(BLACKBIRD_P2P_STATICLIB "${BLACKBIRD_CARGO_TARGET_DIR}/release/libblackbird_p2p.a")
   add_custom_command(
@@ -1422,12 +1445,24 @@ if(BLACKBIRD_USE_IROH)
       "${CMAKE_CURRENT_SOURCE_DIR}/crates/blackbird-p2p/Cargo.toml"
       "${CMAKE_CURRENT_SOURCE_DIR}/crates/blackbird-p2p/Cargo.lock"
       "${CMAKE_CURRENT_SOURCE_DIR}/crates/blackbird-p2p/src/lib.rs"
+      "${CMAKE_CURRENT_SOURCE_DIR}/crates/blackbird-p2p/src/mls_ffi.rs"
       "${CMAKE_CURRENT_SOURCE_DIR}/crates/blackbird-p2p/include/blackbird_p2p_abi.h"
-    COMMENT "Building blackbird-p2p (iroh v1.5.0) Rust C-ABI staticlib"
+      "${CMAKE_CURRENT_SOURCE_DIR}/crates/blackbird-p2p/include/blackbird_mls_abi.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/crates/mp-mls/Cargo.toml"
+      "${CMAKE_CURRENT_SOURCE_DIR}/crates/mp-mls/src/lib.rs"
+      "${CMAKE_CURRENT_SOURCE_DIR}/crates/mp-mls/src/client.rs"
+      "${CMAKE_CURRENT_SOURCE_DIR}/crates/mp-mls/src/crypto.rs"
+      "${CMAKE_CURRENT_SOURCE_DIR}/crates/mp-mls/src/ds.rs"
+      "${CMAKE_CURRENT_SOURCE_DIR}/crates/mp-mls/src/error.rs"
+      "${CMAKE_CURRENT_SOURCE_DIR}/crates/mp-mls/src/framing.rs"
+      "${CMAKE_CURRENT_SOURCE_DIR}/crates/mp-mls/src/identity.rs"
+      "${CMAKE_CURRENT_SOURCE_DIR}/crates/mp-mls/src/invite.rs"
+      "${CMAKE_CURRENT_SOURCE_DIR}/crates/mp-mls/src/policy.rs"
+    COMMENT "Building unified blackbird-p2p (iroh v1.5.0 + mp-mls OpenMLS 0.9.2) Rust C-ABI staticlib"
     VERBATIM)
   add_custom_target(blackbird_p2p_rust DEPENDS "${BLACKBIRD_P2P_STATICLIB}")
   add_dependencies(blackbird_foundation blackbird_p2p_rust)
-  target_compile_definitions(blackbird_foundation PRIVATE BLACKBIRD_HAS_IROH=1)
+  target_compile_definitions(blackbird_foundation PRIVATE BLACKBIRD_HAS_IROH=1 BLACKBIRD_HAS_MLS=1)
   target_include_directories(blackbird_foundation PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/crates/blackbird-p2p/include")
   target_link_libraries(blackbird_foundation PRIVATE "${BLACKBIRD_P2P_STATICLIB}")
   if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
@@ -1436,12 +1471,23 @@ if(BLACKBIRD_USE_IROH)
       "-framework CoreFoundation"
       "-framework SystemConfiguration"
       resolv)
+    target_link_options(blackbird_foundation INTERFACE "LINKER:-dead_strip")
   else()
     target_link_libraries(blackbird_foundation PRIVATE ${CMAKE_DL_LIBS} m)
   endif()
 else()
-  target_compile_definitions(blackbird_foundation PRIVATE BLACKBIRD_HAS_IROH=0)
+  target_compile_definitions(blackbird_foundation PRIVATE BLACKBIRD_HAS_IROH=0 BLACKBIRD_HAS_MLS=0)
 endif()
+
+add_executable(mp_mls_test tests/mp_mls_test.cpp)
+target_link_libraries(mp_mls_test PRIVATE blackbird_foundation OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+if(BLACKBIRD_USE_IROH)
+  target_compile_definitions(mp_mls_test PRIVATE BLACKBIRD_HAS_MLS=1)
+else()
+  target_compile_definitions(mp_mls_test PRIVATE BLACKBIRD_HAS_MLS=0)
+endif()
+add_test(NAME mp_mls COMMAND mp_mls_test)
+set_tests_properties(mp_mls PROPERTIES TIMEOUT 60)
 
 add_executable(p2p_transport_test tests/p2p_transport_test.cpp)
 target_link_libraries(p2p_transport_test PRIVATE blackbird_foundation Threads::Threads)
